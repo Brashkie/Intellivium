@@ -3,7 +3,7 @@
 use ndarray::{Array2, Axis};
 
 use crate::rng::Rng;
-use crate::tape::Tape;
+use crate::tape::{neumaier_sum, Tape};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Activation {
@@ -620,20 +620,21 @@ fn column_stats(x: &Array2<f32>) -> (Array2<f32>, Array2<f32>) {
     let nf = rows as f32;
     let mut mean = Array2::<f32>::zeros((1, cols));
     let mut var = Array2::<f32>::zeros((1, cols));
+    // Welford en una sola pasada por columna: media y varianza a la vez,
+    // numéricamente estable y con la mitad de accesos a memoria.
     for c in 0..cols {
-        let mut m = 0.0;
+        let mut m = 0.0f32;
+        let mut m2 = 0.0f32;
+        let mut n = 0.0f32;
         for r in 0..rows {
-            m += x[[r, c]];
-        }
-        m /= nf;
-        let mut v = 0.0;
-        for r in 0..rows {
+            n += 1.0;
             let d = x[[r, c]] - m;
-            v += d * d;
+            m += d / n;
+            let d2 = x[[r, c]] - m;
+            m2 += d * d2;
         }
-        v /= nf;
         mean[[0, c]] = m;
-        var[[0, c]] = v;
+        var[[0, c]] = m2 / nf;
     }
     (mean, var)
 }
@@ -902,12 +903,12 @@ impl Model {
         if cfg.grad_clip <= 0.0 {
             return 1.0;
         }
-        let mut sq = 0.0f32;
-        for ids in param_ids {
-            for &id in ids {
-                sq += grads[id].iter().map(|&v| v * v).sum::<f32>();
-            }
-        }
+        let sq = neumaier_sum(
+            param_ids
+                .iter()
+                .flatten()
+                .flat_map(|&id| grads[id].iter().map(|&v| v * v)),
+        );
         let norm = sq.sqrt();
         if norm > cfg.grad_clip {
             cfg.grad_clip / (norm + 1e-12)
@@ -976,12 +977,11 @@ impl Model {
         let (loss_val, pids, grads1, _) = self.fw_bw(xb, yb, cfg, rng);
 
         // ε = ρ / (‖g‖ + eps)
-        let mut norm_sq = 0.0f32;
-        for ids in &pids {
-            for &id in ids {
-                norm_sq += grads1[id].iter().map(|&v| v * v).sum::<f32>();
-            }
-        }
+        let norm_sq = neumaier_sum(
+            pids.iter()
+                .flatten()
+                .flat_map(|&id| grads1[id].iter().map(|&v| v * v)),
+        );
         let eps = cfg.sam_rho / (norm_sq.sqrt() + 1e-12);
 
         // Perturbar: w += ε·g

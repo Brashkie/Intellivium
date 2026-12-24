@@ -32,3 +32,5 @@ tsconfig.json
 # ─── Docs internas (README.md y LICENSE sí se incluyen) ───
 CONTRIBUTING.md
 CHANGELOG.md
+
+debug.log

@@ -6,6 +6,26 @@ versionado [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-23
+### Performance
+- **Welford en una pasada** para toda la estadística de normalización
+  (LayerNorm fwd/bwd, BatchNorm bwd, column_stats): media y varianza a la vez
+  en una sola pasada sobre los datos (antes dos), con la mitad de accesos a
+  memoria y mayor estabilidad numérica.
+- **Suma compensada de Neumaier (Kahan mejorado)** en todas las reducciones
+  críticas: las 5 losses (MSE/BCE/CCE/MAE/Huber) y las normas L2 globales de
+  gradient clipping y SAM. Reduce el error de redondeo en sumas largas de f32
+  sin coste perceptible.
+- La corrección se mantiene exacta (gradient-check numérico en verde).
+### Added
+- **Benchmarks con Criterion** (`cargo bench -p neuroforge-core`): paso de
+  entrenamiento de un MLP 64→128→128→10 y LayerNorm a varios anchos.
+  Referencia (contenedor 2 cores, release): MLP ~876 µs/época (batch 64);
+  LayerNorm 64/256/512 feats ≈ 244 µs / 1.98 ms / … por época.
+- Test de precisión de la suma de Neumaier vs suma naïve.
+### Changed
+- `examples/bench.rs` (medía con `Instant`) reemplazado por el bench de Criterion.
+
 ## [0.14.0] - 2026-10-19
 ### Added
 - **Fase 3.5 — Yogi** (`optimizer: "yogi"`, Zaheer et al. 2018). Variante de Adam

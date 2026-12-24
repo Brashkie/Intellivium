@@ -54,3 +54,5 @@ npm/**/*.node
 .DS_Store
 Thumbs.db
 desktop.ini
+
+debug.log

@@ -40,6 +40,24 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// Suma compensada de Neumaier (mejora de Kahan): acumula el error de redondeo
+/// perdido en cada suma y lo reincorpora al final. Reduce drásticamente el error
+/// en sumas largas de f32 (losses, normas) sin coste perceptible.
+pub(crate) fn neumaier_sum<I: IntoIterator<Item = f32>>(iter: I) -> f32 {
+    let mut sum = 0.0f32;
+    let mut c = 0.0f32; // compensación acumulada
+    for x in iter {
+        let t = sum + x;
+        if sum.abs() >= x.abs() {
+            c += (sum - t) + x;
+        } else {
+            c += (x - t) + sum;
+        }
+        sum = t;
+    }
+    sum + c
+}
+
 /// Una cinta de cómputo. Cada `Var` es un índice (usize) hacia esta cinta.
 pub struct Tape {
     values: Vec<Array2<f32>>,
@@ -160,7 +178,7 @@ impl Tape {
     pub fn mse(&mut self, pred: usize, target: usize) -> usize {
         let diff = &self.values[pred] - &self.values[target];
         let n = diff.len() as f32;
-        let loss = (&diff * &diff).sum() / n;
+        let loss = neumaier_sum(diff.iter().map(|&d| d * d)) / n;
         let v = Array2::from_elem((1, 1), loss);
         self.push(v, Op::Mse(pred, target))
     }
@@ -171,11 +189,10 @@ impl Tape {
         let p = &self.values[pred];
         let t = &self.values[target];
         let n = p.len() as f32;
-        let mut acc = 0.0;
-        for (&pi, &ti) in p.iter().zip(t.iter()) {
+        let acc = neumaier_sum(p.iter().zip(t.iter()).map(|(&pi, &ti)| {
             let pc = pi.clamp(EPS, 1.0 - EPS);
-            acc += -(ti * pc.ln() + (1.0 - ti) * (1.0 - pc).ln());
-        }
+            -(ti * pc.ln() + (1.0 - ti) * (1.0 - pc).ln())
+        }));
         let v = Array2::from_elem((1, 1), acc / n);
         self.push(v, Op::Bce(pred, target))
     }
@@ -186,11 +203,10 @@ impl Tape {
         let p = &self.values[pred];
         let t = &self.values[target];
         let n = p.nrows() as f32;
-        let mut acc = 0.0;
-        for (&pi, &ti) in p.iter().zip(t.iter()) {
+        let acc = neumaier_sum(p.iter().zip(t.iter()).map(|(&pi, &ti)| {
             let pc = pi.clamp(EPS, 1.0);
-            acc += -(ti * pc.ln());
-        }
+            -(ti * pc.ln())
+        }));
         let v = Array2::from_elem((1, 1), acc / n);
         self.push(v, Op::Cce(pred, target))
     }
@@ -199,7 +215,7 @@ impl Tape {
     pub fn mae(&mut self, pred: usize, target: usize) -> usize {
         let diff = &self.values[pred] - &self.values[target];
         let n = diff.len() as f32;
-        let loss = diff.iter().map(|&d| d.abs()).sum::<f32>() / n;
+        let loss = neumaier_sum(diff.iter().map(|&d| d.abs())) / n;
         self.push(Array2::from_elem((1, 1), loss), Op::Mae(pred, target))
     }
 
@@ -207,18 +223,14 @@ impl Tape {
     pub fn huber(&mut self, pred: usize, target: usize) -> usize {
         let diff = &self.values[pred] - &self.values[target];
         let n = diff.len() as f32;
-        let loss = diff
-            .iter()
-            .map(|&e| {
-                let a = e.abs();
-                if a <= HUBER_DELTA {
-                    0.5 * e * e
-                } else {
-                    HUBER_DELTA * (a - 0.5 * HUBER_DELTA)
-                }
-            })
-            .sum::<f32>()
-            / n;
+        let loss = neumaier_sum(diff.iter().map(|&e| {
+            let a = e.abs();
+            if a <= HUBER_DELTA {
+                0.5 * e * e
+            } else {
+                HUBER_DELTA * (a - 0.5 * HUBER_DELTA)
+            }
+        })) / n;
         self.push(Array2::from_elem((1, 1), loss), Op::Huber(pred, target))
     }
 
@@ -240,17 +252,18 @@ impl Tape {
         let cf = cols as f32;
         let mut out = Array2::<f32>::zeros((rows, cols));
         for r in 0..rows {
-            let mut mean = 0.0;
+            // Welford en una pasada: media y varianza de la fila a la vez.
+            let mut mean = 0.0f32;
+            let mut m2 = 0.0f32;
+            let mut n = 0.0f32;
             for c in 0..cols {
-                mean += self.values[a][[r, c]];
-            }
-            mean /= cf;
-            let mut var = 0.0;
-            for c in 0..cols {
+                n += 1.0;
                 let d = self.values[a][[r, c]] - mean;
-                var += d * d;
+                mean += d / n;
+                let d2 = self.values[a][[r, c]] - mean;
+                m2 += d * d2;
             }
-            var /= cf;
+            let var = m2 / cf;
             let std = (var + eps).sqrt();
             for c in 0..cols {
                 let xhat = (self.values[a][[r, c]] - mean) / std;
@@ -453,17 +466,18 @@ impl Tape {
                     let mut dgamma = Array2::<f32>::zeros((1, cols));
                     let mut dbeta = Array2::<f32>::zeros((1, cols));
                     for r in 0..rows {
-                        let mut mean = 0.0;
+                        // Welford en una pasada para la media y varianza de la fila.
+                        let mut mean = 0.0f32;
+                        let mut m2 = 0.0f32;
+                        let mut n = 0.0f32;
                         for c in 0..cols {
-                            mean += self.values[a][[r, c]];
-                        }
-                        mean /= cf;
-                        let mut var = 0.0;
-                        for c in 0..cols {
+                            n += 1.0;
                             let d = self.values[a][[r, c]] - mean;
-                            var += d * d;
+                            mean += d / n;
+                            let d2 = self.values[a][[r, c]] - mean;
+                            m2 += d * d2;
                         }
-                        var /= cf;
+                        let var = m2 / cf;
                         let std = (var + eps).sqrt();
 
                         let mut xhat = vec![0.0f32; cols];
@@ -498,18 +512,18 @@ impl Tape {
                     let mut dgamma = Array2::<f32>::zeros((1, cols));
                     let mut dbeta = Array2::<f32>::zeros((1, cols));
                     for c in 0..cols {
-                        // stats del batch para esta columna
-                        let mut mean = 0.0;
+                        // Welford en una pasada: stats del batch para esta columna.
+                        let mut mean = 0.0f32;
+                        let mut m2 = 0.0f32;
+                        let mut n = 0.0f32;
                         for r in 0..rows {
-                            mean += self.values[a][[r, c]];
-                        }
-                        mean /= nf;
-                        let mut var = 0.0;
-                        for r in 0..rows {
+                            n += 1.0;
                             let d = self.values[a][[r, c]] - mean;
-                            var += d * d;
+                            mean += d / n;
+                            let d2 = self.values[a][[r, c]] - mean;
+                            m2 += d * d2;
                         }
-                        var /= nf;
+                        let var = m2 / nf;
                         let std = (var + eps).sqrt();
 
                         let gc = self.values[gamma][[0, c]];
@@ -562,6 +576,27 @@ impl Tape {
 mod tests {
     use super::*;
     use ndarray::array;
+
+    /// La suma compensada de Neumaier conserva términos que la suma naïve de f32
+    /// pierde por redondeo (caso adverso: valor grande, muchos pequeños, resta).
+    #[test]
+    fn neumaier_mejora_la_suma_naive() {
+        let mut v = vec![1.0e8f32];
+        v.resize(100_001, 1.0);
+        v.push(-1.0e8);
+        // exacto = 100_000
+        let compensada = neumaier_sum(v.iter().copied());
+        let naive: f32 = v.iter().sum();
+        assert!(
+            (compensada - 100_000.0).abs() < 1.0,
+            "Neumaier debería dar ~100000, dio {compensada}"
+        );
+        // la naïve pierde precisión de forma notable
+        assert!(
+            (naive - 100_000.0).abs() > (compensada - 100_000.0).abs(),
+            "la compensada debe ser más precisa que la naïve"
+        );
+    }
 
     /// Gradient check numérico de matmul + suma + mse contra diferencias finitas.
     #[test]
