@@ -30,6 +30,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Los builds en docker instalan una toolchain con version fija: `rustup update
+# stable` falla en esas imagenes (os error 18, overlayfs) y dejaba Rust 1.82/1.83.
 jobs:
   # ───────────────────────────────────────────────────────────────
   # Rust unit tests (fail fast)
@@ -107,7 +109,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
             docker: ghcr.io/napi-rs/napi-rs/nodejs-rust:lts-debian
             build: |
-              rustup update stable
+              export RUSTUP_TOOLCHAIN=1.97.0
+              rustup toolchain install 1.97.0 --profile minimal --no-self-update || exit 1
               npm run build:native -- --target x86_64-unknown-linux-gnu
 
           # Linux x64 musl (Alpine)
@@ -115,7 +118,8 @@ jobs:
             target: x86_64-unknown-linux-musl
             docker: ghcr.io/napi-rs/napi-rs/nodejs-rust:lts-alpine
             build: |
-              rustup update stable
+              export RUSTUP_TOOLCHAIN=1.97.0
+              rustup toolchain install 1.97.0 --profile minimal --no-self-update || exit 1
               npm run build:native -- --target x86_64-unknown-linux-musl
 
           # Linux ARM64 GNU
@@ -124,7 +128,8 @@ jobs:
             docker: ghcr.io/napi-rs/napi-rs/nodejs-rust:lts-debian-aarch64
             build: |
               apt-get update && apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-              rustup update stable
+              export RUSTUP_TOOLCHAIN=1.97.0
+              rustup toolchain install 1.97.0 --profile minimal --no-self-update || exit 1
               rustup target add aarch64-unknown-linux-gnu
               export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
               export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
