@@ -1,6 +1,6 @@
 [package]
 name = "neuroforge-core"
-version = "0.15.0"
+version = "0.15.1"
 edition = "2021"
 description = "NeuroForge core: tensor + reverse-mode autograd + nn (pure Rust, no C/C++)"
 license = "Apache-2.0"
@@ -9,13 +9,6 @@ publish = false
 [dependencies]
 ndarray = "0.15"
 
-[dev-dependencies]
-criterion = { version = "0.5", default-features = false }
-
 [lib]
 name = "neuroforge_core"
 path = "src/lib.rs"
-
-[[bench]]
-name = "training"
-harness = false
