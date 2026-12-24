@@ -8,6 +8,11 @@ publish = false
 
 [dependencies]
 ndarray = "0.15"
+# napi-derive arrastra unicode-segmentation (vía convert_case). Sin fijarla,
+# cargo resuelve a la 1.14 (requiere edition2024 / Cargo 1.85), que los
+# contenedores de build de napi-rs (Cargo 1.82/1.83) no pueden parsear y el
+# release falla en `cargo metadata`. La fijamos a la última versión edition2021.
+unicode-segmentation = "=1.12.0"
 
 [lib]
 name = "neuroforge_core"
