@@ -102,10 +102,9 @@ simd! {
     /// Media y varianza (sesgada) en dos pasadas con 8 acumuladores.
     fn mean_var(x: &[f32]) -> (f32, f32) {
         let n = x.len() as f32;
-        let chunks = x.chunks_exact(LANES);
-        let rest = chunks.remainder();
+        let (chunks, rest) = x.as_chunks::<LANES>();
         let mut acc = [0.0f32; LANES];
-        for k in chunks.clone() {
+        for k in chunks {
             for i in 0..LANES {
                 acc[i] += k[i];
             }
@@ -146,8 +145,8 @@ pub(crate) fn column_stats(x: ArrayView2<f32>) -> (Array2<f32>, Array2<f32>) {
 simd! {
     /// Suma de cuadrados acumulada en f64: sin pérdida apreciable de precisión.
     fn sum_sq(x: &[f32]) -> f64 {
-        let chunks = x.chunks_exact(LANES);
-        let tail: f64 = chunks.remainder().iter().map(|&v| v as f64 * v as f64).sum();
+        let (chunks, rest) = x.as_chunks::<LANES>();
+        let tail: f64 = rest.iter().map(|&v| v as f64 * v as f64).sum();
         let mut acc = [0.0f64; LANES];
         for k in chunks {
             for i in 0..LANES {
