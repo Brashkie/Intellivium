@@ -45,14 +45,30 @@ Se inspira en PyTorch, TensorFlow y Flux.jl, pero toma una decisión de ingenier
 
 ## 🚦 Estado del proyecto
 
-> **v0.15.0 · en npm.** El motor está probado y entrena modelos de verdad. Aún es pre-1.0, así que el API puede evolucionar — y la visión grande más abajo es un roadmap, no una afirmación actual.
+> **v0.16.0 · en npm.** El motor está probado y entrena modelos de verdad. Aún es pre-1.0, así que el API puede evolucionar — y la visión grande más abajo es un roadmap, no una afirmación actual.
 
 **Disponible hoy** ✅
 - Diferenciación automática reverse-mode (tape de Wengert, sin `Rc<RefCell>`).
 - Operaciones: `matmul`, `add` con broadcast de bias, `relu`, `sigmoid`, `tanh`, `MSE`.
-- Capas `Dense` (init He), `Model` secuencial, optimizadores **SGD y Adam**, losses **MSE / BCE / cross-entropy categórica**, **softmax** para salida **multiclase**, activaciones extra (**LeakyReLU / ELU / GELU**) y losses **MAE / Huber**, **ops y vistas de tensor** (add/sub/mul, matmul, reducciones, one-hot, reshape/transpose/slice), además de capas **Dropout**, **LayerNorm**, **BatchNorm** y **Embedding**, **mini-batches** con `Dataset`/`DataLoader`, **validación + early stopping + checkpoints**, `Dataset` custom, export/import de pesos, **gradient clipping**, **decaimiento de lr** y **`save`/`load`** de modelos. Internos numéricamente estables (stats Welford en una pasada, sumas compensadas) con suite de benchmarks Criterion.
+- Capas `Dense` (init He), `Model` secuencial, optimizadores **SGD y Adam**, losses **MSE / BCE / cross-entropy categórica**, **softmax** para salida **multiclase**, activaciones extra (**LeakyReLU / ELU / GELU**) y losses **MAE / Huber**, **ops y vistas de tensor** (add/sub/mul, matmul, reducciones, one-hot, reshape/transpose/slice), además de capas **Dropout**, **LayerNorm**, **BatchNorm** y **Embedding**, **mini-batches** con `Dataset`/`DataLoader`, **validación + early stopping + checkpoints**, `Dataset` custom, export/import de pesos, **gradient clipping**, **decaimiento de lr** y **`save`/`load`** de modelos. Losses con suma compensada y normas de gradiente acumuladas en f64.
+- **Optimizado para CPU, no necesita GPU**: kernels vectorizados (AVX2 si la CPU lo tiene, detectado al ejecutar) e hilos para matrices grandes.
 - Bindings N-API + API TypeScript tipado.
 - Validado de punta a punta en XOR (no lineal): **loss 0.247 → 0.0002**.
+
+### Rendimiento en CPU
+
+| Una época (256 muestras, batch 64, Adam) | 0.15.0 | 0.16.0 | Mejora |
+|---|---:|---:|---:|
+| MLP ReLU 64→128→128→10 | 1.05 ms | 0.63 ms | 1.7× |
+| MLP ReLU 64→512→512→10 | 12.9 ms | 7.3 ms | 1.8× |
+| MLP Tanh 64→128→128→10 | 2.43 ms | 0.76 ms | 3.2× |
+| MLP GELU 64→128→128→10 | 1.43 ms | 0.78 ms | 1.8× |
+| Dense 256 + LayerNorm | 2.00 ms | 0.56 ms | 3.6× |
+| Dense 256 + BatchNorm | 2.04 ms | 0.57 ms | 3.6× |
+
+Medianas en un contenedor de 2 núcleos (Xeon 2.1 GHz). Mídelo en tu equipo con `cargo run --release -p neuroforge-core --example bench`.
+
+Los hilos solo se activan en matrices grandes. `INTELLIVIUM_THREADS` fija cuántos usar (`1` los desactiva; por defecto, los núcleos disponibles hasta 8).
 
 ---
 
@@ -263,26 +279,30 @@ El motor es la base. Todo lo de abajo es el plan a largo plazo, fase por fase �
 **Entrenamiento consciente de la nitidez**
 - [x] SAM (Sharpness-Aware Minimization — mínimos más planos, mejor generalización)
 
-### Fase 4 — Optimización del Motor · 🔴
-*Antes de agregar IA moderna.*
+### Fase 4 — Optimización del Motor · 🟡 (prioridad actual)
+*Máximo rendimiento en CPU, antes de agregar IA moderna.*
 
 **SIMD**
-- [ ] Zig SIMD
-- [ ] MatMul optimizado
+- [x] Kernels vectorizados con detección de CPU (AVX2)
+- [x] exp / sigmoid / tanh / softmax vectorizados
+- [ ] Kernels en Zig, C o ASM donde superen a los actuales al medirlos
+- [ ] MatMul propio que supere a `matrixmultiply` con un hilo
 - [ ] Conv optimizada
 
 **Memoria**
 - [ ] Arena Allocator
 - [ ] Buffer Pool
-- [ ] Zero Copy
+- [x] Parámetros sin copia en el forward
+- [x] Optimizadores in-place, sin temporales
+- [ ] Zero Copy entre JS y Rust
 - [ ] Tensor Pool
 
 **Paralelismo**
-- [ ] Rayon
-- [ ] Multi Thread
+- [x] MatMul multihilo
+- [ ] Pool de hilos persistente
 
 **Benchmark**
-- [ ] Benchmarks
+- [x] Benchmarks
 - [ ] Profiler
 
 ### Fase 5 — Arquitecturas Modernas · 🔴
@@ -354,13 +374,8 @@ El motor es la base. Todo lo de abajo es el plan a largo plazo, fase por fase �
 - [ ] Prefetch
 - [ ] Columnar Storage
 
-### Fase 10 — GPU · 🔴
-
-**GPU**
-- [ ] CUDA
-- [ ] ROCm
-- [ ] Metal
-- [ ] Vulkan
+### Fase 10 — Hardware modesto · 🔴
+*Que modelos más grandes quepan y corran en una PC común, sin GPU.*
 
 **Mixed Precision**
 - [ ] FP16
@@ -399,7 +414,6 @@ El motor es la base. Todo lo de abajo es el plan a largo plazo, fase por fase �
 *La visión más ambiciosa.*
 
 **Distribuido**
-- [ ] Multi GPU
 - [ ] Multi Nodo
 
 **Compilador**
@@ -416,7 +430,7 @@ El motor es la base. Todo lo de abajo es el plan a largo plazo, fase por fase �
 
 Ideas charladas para el largo plazo. **No comprometidas** — se listan para no perderlas, no como promesas. La mayoría son de nivel investigación o dependen del tensor N-D.
 
-**Estrategia de usuario primario.** Intellivium sirve a tres perfiles; el orden previsto es **3 → 2 → 1**: primero el *compositor de algoritmos* (extender el motor en Rust — su ventaja real hoy), luego el *inspector teórico* (visualizar/diagnosticar el entrenamiento), y por último el *ingeniero de borde* (GPU, cuantización, serving — el trabajo más pesado y lejano). La Optimización Avanzada (Fase 3.5) es el primer peldaño concreto de esto.
+**Estrategia de usuario primario.** Intellivium sirve a tres perfiles; el orden previsto es **3 → 2 → 1**: primero el *compositor de algoritmos* (extender el motor en Rust — su ventaja real hoy), luego el *inspector teórico* (visualizar/diagnosticar el entrenamiento), y por último el *ingeniero de borde* (cuantización, hardware modesto, serving — el trabajo más pesado y lejano). La Optimización Avanzada (Fase 3.5) es el primer peldaño concreto de esto.
 
 **Optimización y teoría de convergencia**
 - [ ] SPS — Stochastic Polyak Stepsizes (LR automático; más fuerte bajo interpolación)

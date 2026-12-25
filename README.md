@@ -45,14 +45,30 @@ It draws inspiration from PyTorch, TensorFlow and Flux.jl, but makes a deliberat
 
 ## 🚦 Project Status
 
-> **v0.15.0 · on npm.** The engine is tested and trains real models. It's still pre-1.0, so the API may evolve — and the grand vision further down is a roadmap, not a current claim.
+> **v0.16.0 · on npm.** The engine is tested and trains real models. It's still pre-1.0, so the API may evolve — and the grand vision further down is a roadmap, not a current claim.
 
 **Available today** ✅
 - Reverse-mode automatic differentiation (Wengert tape, no `Rc<RefCell>`).
 - Ops: `matmul`, broadcasted bias `add`, `relu`, `sigmoid`, `tanh`, `MSE`.
-- `Dense` layers with He init, sequential `Model`, **SGD & Adam** optimizers, **MSE / BCE / categorical cross-entropy** losses, **softmax** for **multi-class** output, extra activations (**LeakyReLU / ELU / GELU**) and **MAE / Huber** losses, **tensor ops & views** (add/sub/mul, matmul, reductions, one-hot, reshape/transpose/slice), plus **Dropout**, **LayerNorm**, **BatchNorm** and **Embedding** layers, **mini-batch** training with `Dataset`/`DataLoader`, **validation + early stopping + checkpoints**, custom `Dataset`, weight export/import, **gradient clipping**, **LR decay**, and model **`save`/`load`**. Numerically stable internals (Welford one-pass stats, compensated sums) with a Criterion benchmark suite.
+- `Dense` layers with He init, sequential `Model`, **SGD & Adam** optimizers, **MSE / BCE / categorical cross-entropy** losses, **softmax** for **multi-class** output, extra activations (**LeakyReLU / ELU / GELU**) and **MAE / Huber** losses, **tensor ops & views** (add/sub/mul, matmul, reductions, one-hot, reshape/transpose/slice), plus **Dropout**, **LayerNorm**, **BatchNorm** and **Embedding** layers, **mini-batch** training with `Dataset`/`DataLoader`, **validation + early stopping + checkpoints**, custom `Dataset`, weight export/import, **gradient clipping**, **LR decay**, and model **`save`/`load`**. Losses use compensated summation and gradient norms accumulate in f64.
+- **CPU-optimized, no GPU required**: vectorized kernels (AVX2 when the CPU has it, detected at runtime) and threads for large matrices.
 - N-API bindings + typed TypeScript API.
 - Validated end-to-end on the XOR problem (non-linear): **loss 0.247 → 0.0002**.
+
+### CPU performance
+
+| One epoch (256 samples, batch 64, Adam) | 0.15.0 | 0.16.0 | Speedup |
+|---|---:|---:|---:|
+| MLP ReLU 64→128→128→10 | 1.05 ms | 0.63 ms | 1.7× |
+| MLP ReLU 64→512→512→10 | 12.9 ms | 7.3 ms | 1.8× |
+| MLP Tanh 64→128→128→10 | 2.43 ms | 0.76 ms | 3.2× |
+| MLP GELU 64→128→128→10 | 1.43 ms | 0.78 ms | 1.8× |
+| Dense 256 + LayerNorm | 2.00 ms | 0.56 ms | 3.6× |
+| Dense 256 + BatchNorm | 2.04 ms | 0.57 ms | 3.6× |
+
+Medians on a 2-core container (Xeon 2.1 GHz). Measure on your machine with `cargo run --release -p neuroforge-core --example bench`.
+
+Threads only kick in for large matrices. `INTELLIVIUM_THREADS` sets how many to use (`1` disables them; the default is the available cores, up to 8).
 
 ---
 
@@ -263,26 +279,30 @@ The engine is the foundation. Everything below is the long-term plan, phase by p
 **Sharpness-aware training**
 - [x] SAM (Sharpness-Aware Minimization — flatter minima, better generalization)
 
-### Phase 4 — Engine Optimization · 🔴
-*Before adding modern AI.*
+### Phase 4 — Engine Optimization · 🟡 (current priority)
+*Maximum CPU performance, before adding modern AI.*
 
 **SIMD**
-- [ ] Zig SIMD
-- [ ] Optimized MatMul
+- [x] Vectorized kernels with CPU detection (AVX2)
+- [x] Vectorized exp / sigmoid / tanh / softmax
+- [ ] Zig, C or ASM kernels wherever they measure faster than the current ones
+- [ ] Own MatMul that beats single-threaded `matrixmultiply`
 - [ ] Optimized Conv
 
 **Memory**
 - [ ] Arena allocator
 - [ ] Buffer pool
-- [ ] Zero copy
+- [x] Copy-free parameters in the forward pass
+- [x] In-place optimizers, no temporaries
+- [ ] Zero copy between JS and Rust
 - [ ] Tensor pool
 
 **Parallelism**
-- [ ] Rayon
-- [ ] Multi-thread
+- [x] Multi-threaded MatMul
+- [ ] Persistent thread pool
 
 **Benchmark**
-- [ ] Benchmarks
+- [x] Benchmarks
 - [ ] Profiler
 
 ### Phase 5 — Modern Architectures · 🔴
@@ -354,13 +374,8 @@ The engine is the foundation. Everything below is the long-term plan, phase by p
 - [ ] Prefetch
 - [ ] Columnar storage
 
-### Phase 10 — GPU · 🔴
-
-**GPU**
-- [ ] CUDA
-- [ ] ROCm
-- [ ] Metal
-- [ ] Vulkan
+### Phase 10 — Modest Hardware · 🔴
+*Bigger models that fit and run on an ordinary PC, no GPU.*
 
 **Mixed precision**
 - [ ] FP16
@@ -399,7 +414,6 @@ The engine is the foundation. Everything below is the long-term plan, phase by p
 *The most ambitious vision.*
 
 **Distributed**
-- [ ] Multi-GPU
 - [ ] Multi-node
 
 **Compiler**
@@ -416,7 +430,7 @@ The engine is the foundation. Everything below is the long-term plan, phase by p
 
 Ideas discussed for the long term. **Not committed** — listed here so they aren't lost, not as promises. Most are research-grade or depend on the N-D tensor engine.
 
-**Primary-user strategy.** Intellivium serves three profiles; the intended order is **3 → 2 → 1**: first the *algorithm composer* (extend the engine in Rust — its real edge today), then the *theory inspector* (visualize/diagnose training), then the *edge engineer* (GPU, quantization, serving — the heaviest, latest work). Advanced Optimization (Phase 3.5) is the first concrete rung of this.
+**Primary-user strategy.** Intellivium serves three profiles; the intended order is **3 → 2 → 1**: first the *algorithm composer* (extend the engine in Rust — its real edge today), then the *theory inspector* (visualize/diagnose training), then the *edge engineer* (quantization, modest hardware, serving — the heaviest, latest work). Advanced Optimization (Phase 3.5) is the first concrete rung of this.
 
 **Optimization & convergence theory**
 - [ ] SPS — Stochastic Polyak Stepsizes (auto LR; strongest under interpolation)

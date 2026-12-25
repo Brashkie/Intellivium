@@ -1,9 +1,10 @@
 //! Capas, modelo secuencial, entrenamiento y predicción.
 
-use ndarray::{Array2, Axis};
+use ndarray::{Array2, Axis, Zip};
 
+use crate::kernels::{self, AdamStep};
 use crate::rng::Rng;
-use crate::tape::{neumaier_sum, Tape};
+use crate::tape::Tape;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Activation {
@@ -105,7 +106,7 @@ impl Optimizer for Sgd {
         lr: f32,
         _t: i32,
     ) {
-        *p = &*p - &(g * lr);
+        p.scaled_add(-lr, g);
     }
 }
 
@@ -215,16 +216,12 @@ impl Optimizer for Lion {
         lr: f32,
         _t: i32,
     ) {
-        // c = beta1*m + (1-beta1)*g ; update = sign(c)
-        let c = &(&*m * self.beta1) + &(g * (1.0 - self.beta1));
-        let update = c.mapv(|x| x.signum());
-        if self.weight_decay != 0.0 {
-            *p = &*p - &((&update + &(&*p * self.weight_decay)) * lr);
-        } else {
-            *p = &*p - &(update * lr);
-        }
-        // m = beta2*m + (1-beta2)*g
-        *m = &(&*m * self.beta2) + &(g * (1.0 - self.beta2));
+        let (b1, b2, wd) = (self.beta1, self.beta2, self.weight_decay);
+        Zip::from(p).and(g).and(m).for_each(|p, &g, m| {
+            let c = b1 * *m + (1.0 - b1) * g;
+            *p -= lr * (c.signum() + wd * *p);
+            *m = b2 * *m + (1.0 - b2) * g;
+        });
     }
 }
 
@@ -259,15 +256,15 @@ impl Optimizer for Yogi {
         lr: f32,
         t: i32,
     ) {
-        *m = &(&*m * self.beta1) + &(g * (1.0 - self.beta1));
-        let g2 = g * g;
-        // v = v - (1-β₂)·sign(v - g²)·g²
-        let diff = &*v - &g2;
-        let sign = diff.mapv(f32::signum);
-        *v = &*v - &(&(&sign * &g2) * (1.0 - self.beta2));
-        let mhat = &*m / (1.0 - self.beta1.powi(t));
-        let vhat = &*v / (1.0 - self.beta2.powi(t));
-        *p = &*p - &((mhat / (vhat.mapv(f32::sqrt) + self.eps)) * lr);
+        let (b1, b2, eps) = (self.beta1, self.beta2, self.eps);
+        let (c1, c2) = (1.0 / (1.0 - b1.powi(t)), 1.0 / (1.0 - b2.powi(t)));
+        Zip::from(p).and(g).and(m).and(v).for_each(|p, &g, m, v| {
+            *m = b1 * *m + (1.0 - b1) * g;
+            // v = v - (1-β₂)·sign(v - g²)·g²
+            let g2 = g * g;
+            *v -= (1.0 - b2) * (*v - g2).signum() * g2;
+            *p -= lr * (*m * c1) / ((*v * c2).sqrt() + eps);
+        });
     }
 }
 
@@ -392,18 +389,31 @@ fn adam_core(
     t: i32,
     weight_decay: f32,
 ) {
-    *m = &(&*m * b1) + &(g * (1.0 - b1));
-    let g2 = g * g;
-    *v = &(&*v * b2) + &(g2 * (1.0 - b2));
-    let mhat = &*m / (1.0 - b1.powi(t));
-    let vhat = &*v / (1.0 - b2.powi(t));
-    let update = mhat / (vhat.mapv(f32::sqrt) + eps);
-    // AdamW: weight decay desacoplado (p -= lr*(update + wd*p)).
-    if weight_decay != 0.0 {
-        *p = &*p - &((&update + &(&*p * weight_decay)) * lr);
-    } else {
-        *p = &*p - &(update * lr);
+    // Una sola pasada in-place, sin arrays temporales.
+    let k = AdamStep {
+        lr,
+        b1,
+        b2,
+        c1: 1.0 / (1.0 - b1.powi(t)),
+        c2: 1.0 / (1.0 - b2.powi(t)),
+        eps,
+        weight_decay,
+    };
+    if let (Some(p), Some(g), Some(m), Some(v)) = (
+        p.as_slice_mut(),
+        g.as_slice(),
+        m.as_slice_mut(),
+        v.as_slice_mut(),
+    ) {
+        kernels::adam(p, g, m, v, k);
+        return;
     }
+    // Alguno no es contiguo por filas (p. ej. pesos cargados con otro layout).
+    Zip::from(p)
+        .and(g)
+        .and(m)
+        .and(v)
+        .for_each(|p, &g, m, v| k.apply(p, g, m, v));
 }
 
 /// Capa densa (fully-connected): y = act(x . W + b)
@@ -560,31 +570,30 @@ impl Layer {
         opt: &dyn Optimizer,
         lr: f32,
         t: i32,
-        scale: f32,
     ) {
         match self {
             Layer::Dense(d) => {
-                let gw = &grads[ids[0]] * scale;
-                let gb = &grads[ids[1]] * scale;
-                apply_param(&mut d.w, &mut d.mw, &mut d.vw, &gw, opt, lr, t);
-                apply_param(&mut d.b, &mut d.mb, &mut d.vb, &gb, opt, lr, t);
+                let gw = &grads[ids[0]];
+                let gb = &grads[ids[1]];
+                apply_param(&mut d.w, &mut d.mw, &mut d.vw, gw, opt, lr, t);
+                apply_param(&mut d.b, &mut d.mb, &mut d.vb, gb, opt, lr, t);
             }
             Layer::Dropout(_) => {}
             Layer::LayerNorm(ln) => {
-                let gg = &grads[ids[0]] * scale;
-                let gb = &grads[ids[1]] * scale;
-                apply_param(&mut ln.gamma, &mut ln.mg, &mut ln.vg, &gg, opt, lr, t);
-                apply_param(&mut ln.beta, &mut ln.mb, &mut ln.vb, &gb, opt, lr, t);
+                let gg = &grads[ids[0]];
+                let gb = &grads[ids[1]];
+                apply_param(&mut ln.gamma, &mut ln.mg, &mut ln.vg, gg, opt, lr, t);
+                apply_param(&mut ln.beta, &mut ln.mb, &mut ln.vb, gb, opt, lr, t);
             }
             Layer::BatchNorm(bn) => {
-                let gg = &grads[ids[0]] * scale;
-                let gb = &grads[ids[1]] * scale;
-                apply_param(&mut bn.gamma, &mut bn.mg, &mut bn.vg, &gg, opt, lr, t);
-                apply_param(&mut bn.beta, &mut bn.mb, &mut bn.vb, &gb, opt, lr, t);
+                let gg = &grads[ids[0]];
+                let gb = &grads[ids[1]];
+                apply_param(&mut bn.gamma, &mut bn.mg, &mut bn.vg, gg, opt, lr, t);
+                apply_param(&mut bn.beta, &mut bn.mb, &mut bn.vb, gb, opt, lr, t);
             }
             Layer::Embedding(emb) => {
-                let gt = &grads[ids[0]] * scale;
-                apply_param(&mut emb.table, &mut emb.mt, &mut emb.vt, &gt, opt, lr, t);
+                let gt = &grads[ids[0]];
+                apply_param(&mut emb.table, &mut emb.mt, &mut emb.vt, gt, opt, lr, t);
             }
         }
     }
@@ -594,49 +603,32 @@ impl Layer {
     fn add_scaled_grads(&mut self, ids: &[usize], grads: &[Array2<f32>], factor: f32) {
         match self {
             Layer::Dense(d) => {
-                d.w = &d.w + &(&grads[ids[0]] * factor);
-                d.b = &d.b + &(&grads[ids[1]] * factor);
+                d.w.scaled_add(factor, &grads[ids[0]]);
+                d.b.scaled_add(factor, &grads[ids[1]]);
             }
             Layer::Dropout(_) => {}
             Layer::LayerNorm(ln) => {
-                ln.gamma = &ln.gamma + &(&grads[ids[0]] * factor);
-                ln.beta = &ln.beta + &(&grads[ids[1]] * factor);
+                ln.gamma.scaled_add(factor, &grads[ids[0]]);
+                ln.beta.scaled_add(factor, &grads[ids[1]]);
             }
             Layer::BatchNorm(bn) => {
-                bn.gamma = &bn.gamma + &(&grads[ids[0]] * factor);
-                bn.beta = &bn.beta + &(&grads[ids[1]] * factor);
+                bn.gamma.scaled_add(factor, &grads[ids[0]]);
+                bn.beta.scaled_add(factor, &grads[ids[1]]);
             }
             Layer::Embedding(e) => {
-                e.table = &e.table + &(&grads[ids[0]] * factor);
+                e.table.scaled_add(factor, &grads[ids[0]]);
             }
         }
     }
 }
 
-/// Media y varianza (sesgada) por columna sobre las filas (batch).
-/// Devuelve dos arrays (1, cols).
-fn column_stats(x: &Array2<f32>) -> (Array2<f32>, Array2<f32>) {
-    let (rows, cols) = (x.nrows(), x.ncols());
-    let nf = rows as f32;
-    let mut mean = Array2::<f32>::zeros((1, cols));
-    let mut var = Array2::<f32>::zeros((1, cols));
-    // Welford en una sola pasada por columna: media y varianza a la vez,
-    // numéricamente estable y con la mitad de accesos a memoria.
-    for c in 0..cols {
-        let mut m = 0.0f32;
-        let mut m2 = 0.0f32;
-        let mut n = 0.0f32;
-        for r in 0..rows {
-            n += 1.0;
-            let d = x[[r, c]] - m;
-            m += d / n;
-            let d2 = x[[r, c]] - m;
-            m2 += d * d2;
-        }
-        mean[[0, c]] = m;
-        var[[0, c]] = m2 / nf;
-    }
-    (mean, var)
+/// Suma de cuadrados de todos los gradientes de parámetros (norma L2 global²).
+fn grad_norm_sq(param_ids: &[Vec<usize>], grads: &[Array2<f32>]) -> f32 {
+    param_ids
+        .iter()
+        .flatten()
+        .map(|&id| kernels::sum_sq(grads[id].as_slice_memory_order().expect("contiguo")))
+        .sum::<f64>() as f32
 }
 
 /// Actualiza un parámetro con SGD o Adam.
@@ -764,9 +756,9 @@ impl Model {
     /// use stats del batch. Devuelve (salida, ids de parámetros por capa,
     /// actualizaciones de running stats de BatchNorm: (índice de capa, mean, var)).
     #[allow(clippy::type_complexity)]
-    fn forward_tape(
-        &self,
-        tape: &mut Tape,
+    fn forward_tape<'a>(
+        &'a self,
+        tape: &mut Tape<'a>,
         x: usize,
         training: bool,
         mut rng: Option<&mut Rng>,
@@ -781,8 +773,8 @@ impl Model {
         for (li, layer) in self.layers.iter().enumerate() {
             match layer {
                 Layer::Dense(d) => {
-                    let wid = tape.leaf(d.w.clone());
-                    let bid = tape.leaf(d.b.clone());
+                    let wid = tape.param(&d.w);
+                    let bid = tape.param(&d.b);
                     let z = tape.matmul(cur, wid);
                     let z = tape.add(z, bid);
                     cur = match d.act {
@@ -806,16 +798,16 @@ impl Model {
                     params.push(vec![]);
                 }
                 Layer::LayerNorm(ln) => {
-                    let gid = tape.leaf(ln.gamma.clone());
-                    let bid = tape.leaf(ln.beta.clone());
+                    let gid = tape.param(&ln.gamma);
+                    let bid = tape.param(&ln.beta);
                     cur = tape.layer_norm(cur, gid, bid, ln.eps);
                     params.push(vec![gid, bid]);
                 }
                 Layer::BatchNorm(bn) => {
-                    let gid = tape.leaf(bn.gamma.clone());
-                    let bid = tape.leaf(bn.beta.clone());
+                    let gid = tape.param(&bn.gamma);
+                    let bid = tape.param(&bn.beta);
                     if training {
-                        let (mean, var) = column_stats(tape.value(cur));
+                        let (mean, var) = kernels::column_stats(tape.value(cur));
                         cur = tape.batch_norm(cur, gid, bid, &mean, &var, bn.eps);
                         bn_updates.push((li, mean, var));
                     } else {
@@ -831,7 +823,7 @@ impl Model {
                     params.push(vec![gid, bid]);
                 }
                 Layer::Embedding(emb) => {
-                    let tid = tape.leaf(emb.table.clone());
+                    let tid = tape.param(&emb.table);
                     cur = tape.embedding(cur, tid, emb.dim());
                     params.push(vec![tid]);
                 }
@@ -842,9 +834,9 @@ impl Model {
 
     pub fn predict(&self, x: &Array2<f32>) -> Array2<f32> {
         let mut tape = Tape::with_capacity(self.layers.len() * 6 + 4);
-        let xid = tape.leaf(x.clone());
+        let xid = tape.constant(x);
         let (out, _, _) = self.forward_tape(&mut tape, xid, false, None);
-        tape.value(out).clone()
+        tape.value(out).to_owned()
     }
 
     fn build_loss(tape: &mut Tape, loss: Loss, out: usize, yid: usize) -> usize {
@@ -873,8 +865,8 @@ impl Model {
         Vec<(usize, Array2<f32>, Array2<f32>)>,
     ) {
         let mut tape = Tape::with_capacity(self.layers.len() * 6 + 4);
-        let xid = tape.leaf(xb.clone());
-        let yid = tape.leaf(yb.clone());
+        let xid = tape.constant(xb);
+        let yid = tape.constant(yb);
         let (out, param_ids, bn_updates) = self.forward_tape(&mut tape, xid, true, Some(rng));
         let loss = Self::build_loss(&mut tape, cfg.loss, out, yid);
         let loss_val = tape.value(loss)[[0, 0]];
@@ -903,12 +895,7 @@ impl Model {
         if cfg.grad_clip <= 0.0 {
             return 1.0;
         }
-        let sq = neumaier_sum(
-            param_ids
-                .iter()
-                .flatten()
-                .flat_map(|&id| grads[id].iter().map(|&v| v * v)),
-        );
+        let sq = grad_norm_sq(param_ids, grads);
         let norm = sq.sqrt();
         if norm > cfg.grad_clip {
             cfg.grad_clip / (norm + 1e-12)
@@ -921,14 +908,19 @@ impl Model {
     fn apply_all(
         &mut self,
         param_ids: &[Vec<usize>],
-        grads: &[Array2<f32>],
+        grads: &mut [Array2<f32>],
         cfg: &TrainConfig,
         lr: f32,
         scale: f32,
     ) {
+        if scale != 1.0 {
+            for &id in param_ids.iter().flatten() {
+                grads[id] *= scale;
+            }
+        }
         for (li, ids) in param_ids.iter().enumerate() {
             if !ids.is_empty() {
-                self.layers[li].apply_grads(ids, grads, cfg.optimizer.as_ref(), lr, self.t, scale);
+                self.layers[li].apply_grads(ids, grads, cfg.optimizer.as_ref(), lr, self.t);
             }
         }
     }
@@ -954,11 +946,11 @@ impl Model {
         lr: f32,
         rng: &mut Rng,
     ) -> f32 {
-        let (loss_val, param_ids, grads, bn_updates) = self.fw_bw(xb, yb, cfg, rng);
+        let (loss_val, param_ids, mut grads, bn_updates) = self.fw_bw(xb, yb, cfg, rng);
         self.apply_bn_updates(&bn_updates);
         let scale = self.clip_scale(&param_ids, &grads, cfg);
         self.t += 1;
-        self.apply_all(&param_ids, &grads, cfg, lr, scale);
+        self.apply_all(&param_ids, &mut grads, cfg, lr, scale);
         loss_val
     }
 
@@ -977,11 +969,7 @@ impl Model {
         let (loss_val, pids, grads1, _) = self.fw_bw(xb, yb, cfg, rng);
 
         // ε = ρ / (‖g‖ + eps)
-        let norm_sq = neumaier_sum(
-            pids.iter()
-                .flatten()
-                .flat_map(|&id| grads1[id].iter().map(|&v| v * v)),
-        );
+        let norm_sq = grad_norm_sq(&pids, &grads1);
         let eps = cfg.sam_rho / (norm_sq.sqrt() + 1e-12);
 
         // Perturbar: w += ε·g
@@ -992,7 +980,7 @@ impl Model {
         }
 
         // Pass 2: gradiente en el punto perturbado.
-        let (_, pids2, grads2, bn_updates) = self.fw_bw(xb, yb, cfg, rng);
+        let (_, pids2, mut grads2, bn_updates) = self.fw_bw(xb, yb, cfg, rng);
 
         // Restaurar los pesos (mismo g que al perturbar).
         for (li, ids) in pids.iter().enumerate() {
@@ -1005,15 +993,15 @@ impl Model {
         self.apply_bn_updates(&bn_updates);
         let scale = self.clip_scale(&pids2, &grads2, cfg);
         self.t += 1;
-        self.apply_all(&pids2, &grads2, cfg, lr, scale);
+        self.apply_all(&pids2, &mut grads2, cfg, lr, scale);
         loss_val
     }
 
     /// Calcula la loss sobre un conjunto sin actualizar pesos (modo eval).
     pub fn evaluate(&self, x: &Array2<f32>, y: &Array2<f32>, loss: Loss) -> f32 {
         let mut tape = Tape::with_capacity(self.layers.len() * 6 + 4);
-        let xid = tape.leaf(x.clone());
-        let yid = tape.leaf(y.clone());
+        let xid = tape.constant(x);
+        let yid = tape.constant(y);
         let (out, _, _) = self.forward_tape(&mut tape, xid, false, None);
         let l = Self::build_loss(&mut tape, loss, out, yid);
         tape.value(l)[[0, 0]]

@@ -1,80 +1,91 @@
-//! Micro-benchmark del bucle de entrenamiento y las capas de normalización,
-//! con `std::time` y estadística simple (muestras + media/min/desv. estándar).
-//! Sin dependencias externas. Ejecutar en release:
+//! Benchmark del motor con `std::time`, sin dependencias externas.
+//! Mide SOLO el trabajo (la creación del modelo y los datos queda fuera).
 //!   cargo run --release -p neuroforge-core --example bench
+use std::hint::black_box;
 use std::time::Instant;
 
 use ndarray::Array2;
-use neuroforge_core::{Activation, Adam, Layer, Loss, Model, Optimizer, Rng, TrainConfig};
+use neuroforge_core::{Activation, Adam, Layer, Loss, Model, Rng, TrainConfig};
 
-/// Corre `f` `warmup` veces (descartadas) y luego `samples` veces, midiendo cada
-/// repetición, e imprime media, mínimo y desviación estándar en microsegundos.
-fn bench<F: FnMut()>(name: &str, warmup: usize, samples: usize, mut f: F) {
-    for _ in 0..warmup {
+/// Mediana y mínimo (µs) de `samples` corridas, tras 5 de calentamiento.
+fn bench<F: FnMut()>(name: &str, samples: usize, mut f: F) {
+    for _ in 0..5 {
         f();
     }
-    let mut times = Vec::with_capacity(samples);
-    for _ in 0..samples {
-        let t0 = Instant::now();
-        f();
-        times.push(t0.elapsed().as_secs_f64() * 1e6); // µs
-    }
-    let n = times.len() as f64;
-    let mean = times.iter().sum::<f64>() / n;
-    let min = times.iter().cloned().fold(f64::INFINITY, f64::min);
-    let var = times.iter().map(|t| (t - mean).powi(2)).sum::<f64>() / n;
-    let sd = var.sqrt();
+    let mut t: Vec<f64> = (0..samples)
+        .map(|_| {
+            let t0 = Instant::now();
+            f();
+            t0.elapsed().as_secs_f64() * 1e6
+        })
+        .collect();
+    t.sort_by(|a, b| a.total_cmp(b));
     println!(
-        "{name:<28}  media {mean:>9.2} µs   min {min:>9.2} µs   ±{sd:>7.2} µs   (n={samples})"
+        "{name:<26} mediana {:>10.1} µs   min {:>10.1} µs",
+        t[samples / 2],
+        t[0]
     );
 }
 
-fn cfg(batch: usize, loss: Loss, opt: Box<dyn Optimizer>) -> TrainConfig {
-    TrainConfig {
-        epochs: 1,
-        lr: 0.01,
-        loss,
-        optimizer: opt,
-        batch_size: batch,
-        grad_clip: 0.0,
-        lr_decay: 1.0,
-        patience: 0,
-        min_delta: 0.0,
-        restore_best: false,
-        sam_rho: 0.0,
-    }
+fn train(name: &str, inp: usize, out: usize, loss: Loss, layers: Vec<Layer>, rng: &mut Rng) {
+    let x = Array2::from_shape_fn((256, inp), |_| rng.normal());
+    let y = Array2::from_shape_fn((256, out), |(i, j)| if j == i % out { 1.0 } else { 0.0 });
+    let mut model = Model::new(layers);
+    let mut cfg = TrainConfig::adam(1, 1e-4);
+    cfg.optimizer = Box::<Adam>::default();
+    cfg.loss = loss;
+    cfg.batch_size = 64;
+    // Una época = 4 pasos (forward + backward + update) de batch 64.
+    bench(name, 60, || {
+        black_box(model.train(&x, &y, &cfg));
+    });
 }
 
 fn main() {
-    // --- MLP 64->128->128->10, batch 64, una época ---
-    {
-        let mut rng = Rng::new(42);
-        let x = Array2::from_shape_fn((256, 64), |_| rng.normal());
-        let y = Array2::from_shape_fn((256, 10), |(i, j)| if j == i % 10 { 1.0 } else { 0.0 });
-        bench("mlp_64-128-128-10_b64", 5, 50, || {
-            let mut r = Rng::new(42);
-            let mut model = Model::new(vec![
-                Layer::dense(64, 128, Activation::Relu, &mut r),
-                Layer::dense(128, 128, Activation::Relu, &mut r),
-                Layer::dense(128, 10, Activation::Softmax, &mut r),
-            ]);
-            model.train(&x, &y, &cfg(64, Loss::Cce, Box::<Adam>::default()));
-        });
+    let mut r = Rng::new(42);
+
+    for (name, h) in [("mlp_relu_128", 128usize), ("mlp_relu_512", 512)] {
+        let layers = vec![
+            Layer::dense(64, h, Activation::Relu, &mut r),
+            Layer::dense(h, h, Activation::Relu, &mut r),
+            Layer::dense(h, 10, Activation::Softmax, &mut r),
+        ];
+        train(name, 64, 10, Loss::Cce, layers, &mut r);
     }
 
-    // --- LayerNorm a varios anchos (mide el efecto de Welford 1-pasada) ---
-    for &feat in &[64usize, 256, 512] {
-        let mut rng = Rng::new(7);
-        let x = Array2::from_shape_fn((128, feat), |_| rng.normal());
-        let y = Array2::from_shape_fn((128, 1), |_| rng.uniform());
-        bench(&format!("layernorm_{feat}feat_b32"), 5, 50, || {
-            let mut r = Rng::new(7);
-            let mut model = Model::new(vec![
-                Layer::dense(feat, feat, Activation::Relu, &mut r),
-                Layer::layer_norm(feat),
-                Layer::dense(feat, 1, Activation::Sigmoid, &mut r),
-            ]);
-            model.train(&x, &y, &cfg(32, Loss::Mse, Box::<Adam>::default()));
-        });
+    for (name, act) in [
+        ("mlp_tanh_128", Activation::Tanh),
+        ("mlp_gelu_128", Activation::Gelu),
+    ] {
+        let layers = vec![
+            Layer::dense(64, 128, act, &mut r),
+            Layer::dense(128, 128, act, &mut r),
+            Layer::dense(128, 10, Activation::Softmax, &mut r),
+        ];
+        train(name, 64, 10, Loss::Cce, layers, &mut r);
     }
+
+    let layers = vec![
+        Layer::dense(64, 256, Activation::Relu, &mut r),
+        Layer::layer_norm(256),
+        Layer::dense(256, 10, Activation::Softmax, &mut r),
+    ];
+    train("layernorm_256", 64, 10, Loss::Cce, layers, &mut r);
+
+    let layers = vec![
+        Layer::dense(64, 256, Activation::Relu, &mut r),
+        Layer::batch_norm(256),
+        Layer::dense(256, 10, Activation::Softmax, &mut r),
+    ];
+    train("batchnorm_256", 64, 10, Loss::Cce, layers, &mut r);
+
+    let model = Model::new(vec![
+        Layer::dense(64, 256, Activation::Relu, &mut r),
+        Layer::dense(256, 256, Activation::Relu, &mut r),
+        Layer::dense(256, 10, Activation::Softmax, &mut r),
+    ]);
+    let x = Array2::from_shape_fn((256, 64), |_| r.normal());
+    bench("predict_256x256", 200, || {
+        black_box(model.predict(&x));
+    });
 }

@@ -5,6 +5,7 @@
 //! - `nn`:   capas densas + modelo secuencial + train/predict.
 //! - `rng`:  RNG mínimo para inicialización.
 
+mod kernels;
 pub mod nn;
 pub mod rng;
 pub mod tape;

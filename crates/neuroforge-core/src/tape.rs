@@ -3,13 +3,15 @@
 //! Sin Rc<RefCell>: cada operación registra un nodo en la cinta y `backward`
 //! recorre la cinta al revés acumulando gradientes. Todo en f32 / Array2.
 
-use ndarray::{Array2, Axis};
+use ndarray::{Array2, ArrayView2, Axis, CowArray, Ix2, Zip};
 
+use crate::kernels;
 use crate::rng::Rng;
 
 #[derive(Clone)]
 enum Op {
     Leaf,
+    Const,             // entrada sin gradiente (datos): el backward la salta
     Add(usize, usize), // soporta broadcast de bias (1, n) sobre (batch, n)
     MatMul(usize, usize),
     Relu(usize),
@@ -32,18 +34,13 @@ enum Op {
 
 const EPS: f32 = 1e-7;
 const LEAKY_ALPHA: f32 = 0.01;
-const GELU_C: f32 = 1.702;
 const HUBER_DELTA: f32 = 1.0;
-
-#[inline]
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
 
 /// Suma compensada de Neumaier (mejora de Kahan): acumula el error de redondeo
 /// perdido en cada suma y lo reincorpora al final. Reduce drásticamente el error
-/// en sumas largas de f32 (losses, normas) sin coste perceptible.
-pub(crate) fn neumaier_sum<I: IntoIterator<Item = f32>>(iter: I) -> f32 {
+/// en sumas largas de f32. Es serial: solo se usa en las losses, que suman pocos
+/// elementos; las normas de gradientes usan `kernels::sum_sq`.
+fn neumaier_sum<I: IntoIterator<Item = f32>>(iter: I) -> f32 {
     let mut sum = 0.0f32;
     let mut c = 0.0f32; // compensación acumulada
     for x in iter {
@@ -58,20 +55,37 @@ pub(crate) fn neumaier_sum<I: IntoIterator<Item = f32>>(iter: I) -> f32 {
     sum + c
 }
 
+/// Suma `d` al gradiente acumulado; el primer aporte se mueve sin copiar.
+fn accumulate(slot: &mut Array2<f32>, d: Array2<f32>) {
+    if slot.is_empty() {
+        *slot = d;
+    } else {
+        *slot += &d;
+    }
+}
+
+/// Aplica un kernel in-place sobre una copia contigua de `x`.
+fn map_with(x: ArrayView2<f32>, f: fn(&mut [f32])) -> Array2<f32> {
+    let mut v = x.as_standard_layout().into_owned();
+    f(v.as_slice_mut().expect("layout contiguo"));
+    v
+}
+
 /// Una cinta de cómputo. Cada `Var` es un índice (usize) hacia esta cinta.
-pub struct Tape {
-    values: Vec<Array2<f32>>,
+/// Los parámetros se toman prestados (`'a`): no se copian en cada paso.
+pub struct Tape<'a> {
+    values: Vec<CowArray<'a, f32, Ix2>>,
     ops: Vec<Op>,
     masks: std::collections::HashMap<usize, Array2<f32>>,
 }
 
-impl Default for Tape {
+impl Default for Tape<'_> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Tape {
+impl<'a> Tape<'a> {
     pub fn new() -> Self {
         Tape {
             values: Vec::new(),
@@ -91,7 +105,7 @@ impl Tape {
 
     fn push(&mut self, value: Array2<f32>, op: Op) -> usize {
         let id = self.values.len();
-        self.values.push(value);
+        self.values.push(value.into());
         self.ops.push(op);
         id
     }
@@ -101,12 +115,30 @@ impl Tape {
         self.push(value, Op::Leaf)
     }
 
-    pub fn value(&self, id: usize) -> &Array2<f32> {
-        &self.values[id]
+    /// Registra un parámetro prestado, sin copiarlo.
+    pub fn param(&mut self, value: &'a Array2<f32>) -> usize {
+        self.values.push(value.view().into());
+        self.ops.push(Op::Leaf);
+        self.values.len() - 1
+    }
+
+    /// Registra datos prestados que no necesitan gradiente (entradas, targets).
+    pub fn constant(&mut self, value: &'a Array2<f32>) -> usize {
+        self.values.push(value.view().into());
+        self.ops.push(Op::Const);
+        self.values.len() - 1
+    }
+
+    pub fn value(&self, id: usize) -> ArrayView2<'_, f32> {
+        self.values[id].view()
+    }
+
+    fn needs_grad(&self, id: usize) -> bool {
+        !matches!(self.ops[id], Op::Const)
     }
 
     pub fn matmul(&mut self, a: usize, b: usize) -> usize {
-        let v = self.values[a].dot(&self.values[b]);
+        let v = kernels::matmul(self.value(a), self.value(b));
         self.push(v, Op::MatMul(a, b))
     }
 
@@ -128,33 +160,20 @@ impl Tape {
     }
 
     pub fn sigmoid(&mut self, a: usize) -> usize {
-        let v = self.values[a].mapv(|x| 1.0 / (1.0 + (-x).exp()));
+        let v = map_with(self.value(a), kernels::sigmoid_inplace);
         self.push(v, Op::Sigmoid(a))
     }
 
     pub fn tanh(&mut self, a: usize) -> usize {
-        let v = self.values[a].mapv(|x| x.tanh());
+        let v = map_with(self.value(a), kernels::tanh_inplace);
         self.push(v, Op::Tanh(a))
     }
 
     /// Softmax por filas (numéricamente estable: resta el máximo de cada fila).
     pub fn softmax(&mut self, a: usize) -> usize {
-        let z = &self.values[a];
-        let mut out = Array2::zeros(z.raw_dim());
-        for r in 0..z.nrows() {
-            let mut m = f32::NEG_INFINITY;
-            for c in 0..z.ncols() {
-                m = m.max(z[[r, c]]);
-            }
-            let mut sum = 0.0;
-            for c in 0..z.ncols() {
-                let e = (z[[r, c]] - m).exp();
-                out[[r, c]] = e;
-                sum += e;
-            }
-            for c in 0..z.ncols() {
-                out[[r, c]] /= sum;
-            }
+        let mut out = self.value(a).as_standard_layout().into_owned();
+        for mut row in out.rows_mut() {
+            kernels::softmax_inplace(row.as_slice_mut().expect("fila contigua"));
         }
         self.push(out, Op::Softmax(a))
     }
@@ -165,12 +184,12 @@ impl Tape {
     }
 
     pub fn elu(&mut self, a: usize) -> usize {
-        let v = self.values[a].mapv(|x| if x > 0.0 { x } else { x.exp() - 1.0 });
+        let v = map_with(self.value(a), kernels::elu_inplace);
         self.push(v, Op::Elu(a))
     }
 
     pub fn gelu(&mut self, a: usize) -> usize {
-        let v = self.values[a].mapv(|x| x * sigmoid(GELU_C * x));
+        let v = map_with(self.value(a), kernels::gelu_inplace);
         self.push(v, Op::Gelu(a))
     }
 
@@ -248,27 +267,14 @@ impl Tape {
 
     /// Layer Normalization por filas: y = gamma * (x-mean)/sqrt(var+eps) + beta.
     pub fn layer_norm(&mut self, a: usize, gamma: usize, beta: usize, eps: f32) -> usize {
-        let (rows, cols) = (self.values[a].nrows(), self.values[a].ncols());
-        let cf = cols as f32;
-        let mut out = Array2::<f32>::zeros((rows, cols));
-        for r in 0..rows {
-            // Welford en una pasada: media y varianza de la fila a la vez.
-            let mut mean = 0.0f32;
-            let mut m2 = 0.0f32;
-            let mut n = 0.0f32;
-            for c in 0..cols {
-                n += 1.0;
-                let d = self.values[a][[r, c]] - mean;
-                mean += d / n;
-                let d2 = self.values[a][[r, c]] - mean;
-                m2 += d * d2;
-            }
-            let var = m2 / cf;
-            let std = (var + eps).sqrt();
-            for c in 0..cols {
-                let xhat = (self.values[a][[r, c]] - mean) / std;
-                out[[r, c]] = self.values[gamma][[0, c]] * xhat + self.values[beta][[0, c]];
-            }
+        let mut out = self.value(a).as_standard_layout().into_owned();
+        for mut row in out.rows_mut() {
+            let (mean, var) = kernels::mean_var(row.as_slice().expect("fila contigua"));
+            let inv = 1.0 / (var + eps).sqrt();
+            Zip::from(&mut row)
+                .and(self.value(gamma).row(0))
+                .and(self.value(beta).row(0))
+                .for_each(|x, &g, &b| *x = g * ((*x - mean) * inv) + b);
         }
         self.push(out, Op::LayerNorm(a, gamma, beta, eps))
     }
@@ -286,14 +292,15 @@ impl Tape {
         var: &Array2<f32>,
         eps: f32,
     ) -> usize {
-        let (rows, cols) = (self.values[a].nrows(), self.values[a].ncols());
-        let mut out = Array2::<f32>::zeros((rows, cols));
-        for c in 0..cols {
-            let std = (var[[0, c]] + eps).sqrt();
-            for r in 0..rows {
-                let xhat = (self.values[a][[r, c]] - mean[[0, c]]) / std;
-                out[[r, c]] = self.values[gamma][[0, c]] * xhat + self.values[beta][[0, c]];
-            }
+        let inv = var.mapv(|v| 1.0 / (v + eps).sqrt());
+        let mut out = self.value(a).as_standard_layout().into_owned();
+        for mut row in out.rows_mut() {
+            Zip::from(&mut row)
+                .and(mean.row(0))
+                .and(inv.row(0))
+                .and(self.value(gamma).row(0))
+                .and(self.value(beta).row(0))
+                .for_each(|x, &m, &i, &g, &b| *x = g * ((*x - m) * i) + b);
         }
         self.push(out, Op::BatchNorm(a, gamma, beta, eps))
     }
@@ -315,93 +322,101 @@ impl Tape {
         self.push(out, Op::Embedding(idx, table, dim))
     }
 
-    /// Backprop desde `out` (típicamente la loss escalar). Devuelve el gradiente
-    /// de CADA nodo de la cinta, indexado por su id.
+    /// Backprop desde `out` (típicamente la loss escalar). Devuelve un gradiente
+    /// por nodo, indexado por su id. Solo los `leaf`/`param` lo conservan; el de
+    /// los nodos intermedios se consume y los `constant` quedan vacíos.
     pub fn backward(&self, out: usize) -> Vec<Array2<f32>> {
-        let mut grads: Vec<Array2<f32>> = self
-            .values
-            .iter()
-            .map(|v| Array2::zeros(v.raw_dim()))
-            .collect();
-        grads[out].fill(1.0);
+        let mut grads: Vec<Array2<f32>> = vec![Array2::default((0, 0)); self.ops.len()];
+        grads[out] = Array2::ones(self.values[out].raw_dim());
 
         for i in (0..self.ops.len()).rev() {
-            // Los leaves acumulan el gradiente final; no se deben vaciar.
-            if matches!(self.ops[i], Op::Leaf) {
-                continue;
-            }
-            // `take` evita clonar el gradiente entrante (se reemplaza por vacío;
-            // el nodo ya no se vuelve a leer en el recorrido inverso).
-            let g = std::mem::take(&mut grads[i]);
             match self.ops[i] {
-                Op::Leaf => {}
-                Op::Add(a, b) => {
-                    grads[a] += &g;
-                    if self.values[b].shape()[0] == 1 && g.shape()[0] != 1 {
-                        let summed = g.sum_axis(Axis(0)).insert_axis(Axis(0));
-                        grads[b] += &summed;
-                    } else {
-                        grads[b] += &g;
+                Op::Const => {
+                    grads[i] = Array2::default((0, 0));
+                    continue;
+                }
+                Op::Leaf => {
+                    if grads[i].is_empty() {
+                        grads[i] = Array2::zeros(self.values[i].raw_dim());
                     }
+                    continue;
+                }
+                _ => {}
+            }
+            // `take` evita clonar: este nodo ya no se vuelve a leer.
+            let mut g = std::mem::take(&mut grads[i]);
+            if g.is_empty() {
+                continue; // no influye en `out`
+            }
+            match self.ops[i] {
+                Op::Leaf | Op::Const => {}
+                Op::Add(a, b) => {
+                    if self.values[b].nrows() == 1 && g.nrows() != 1 {
+                        let summed = g.sum_axis(Axis(0)).insert_axis(Axis(0));
+                        accumulate(&mut grads[b], summed);
+                    } else {
+                        accumulate(&mut grads[b], g.clone());
+                    }
+                    accumulate(&mut grads[a], g);
                 }
                 Op::MatMul(a, b) => {
-                    let da = g.dot(&self.values[b].t());
-                    let db = self.values[a].t().dot(&g);
-                    grads[a] += &da;
-                    grads[b] += &db;
+                    if self.needs_grad(b) {
+                        let db = kernels::matmul(self.value(a).reversed_axes(), g.view());
+                        accumulate(&mut grads[b], db);
+                    }
+                    if self.needs_grad(a) {
+                        let da = kernels::matmul(g.view(), self.value(b).reversed_axes());
+                        accumulate(&mut grads[a], da);
+                    }
                 }
                 Op::Relu(a) => {
-                    let mask = self.values[a].mapv(|x| if x > 0.0 { 1.0 } else { 0.0 });
-                    grads[a] += &(&g * &mask);
+                    g.zip_mut_with(&self.values[a], |g, &x| *g = if x > 0.0 { *g } else { 0.0 });
+                    accumulate(&mut grads[a], g);
                 }
                 Op::Sigmoid(a) => {
-                    let s = &self.values[i];
-                    let d = s.mapv(|y| y * (1.0 - y));
-                    grads[a] += &(&g * &d);
+                    g.zip_mut_with(&self.values[i], |g, &y| *g *= y * (1.0 - y));
+                    accumulate(&mut grads[a], g);
                 }
                 Op::Tanh(a) => {
-                    let t = &self.values[i];
-                    let d = t.mapv(|y| 1.0 - y * y);
-                    grads[a] += &(&g * &d);
+                    g.zip_mut_with(&self.values[i], |g, &y| *g *= 1.0 - y * y);
+                    accumulate(&mut grads[a], g);
                 }
                 Op::Softmax(a) => {
                     // dz = s ⊙ (g - rowsum(g ⊙ s))
-                    let s = &self.values[i];
-                    let mut dz = Array2::zeros(s.raw_dim());
-                    for r in 0..s.nrows() {
-                        let mut dot = 0.0;
-                        for c in 0..s.ncols() {
-                            dot += g[[r, c]] * s[[r, c]];
-                        }
-                        for c in 0..s.ncols() {
-                            dz[[r, c]] = s[[r, c]] * (g[[r, c]] - dot);
-                        }
+                    for (mut gr, sr) in g.rows_mut().into_iter().zip(self.values[i].rows()) {
+                        let dot = gr.dot(&sr);
+                        gr.zip_mut_with(&sr, |g, &s| *g = s * (*g - dot));
                     }
-                    grads[a] += &dz;
+                    accumulate(&mut grads[a], g);
                 }
                 Op::LeakyRelu(a) => {
-                    let d = self.values[a].mapv(|x| if x > 0.0 { 1.0 } else { LEAKY_ALPHA });
-                    grads[a] += &(&g * &d);
+                    g.zip_mut_with(&self.values[a], |g, &x| {
+                        *g *= if x > 0.0 { 1.0 } else { LEAKY_ALPHA }
+                    });
+                    accumulate(&mut grads[a], g);
                 }
                 Op::Elu(a) => {
-                    // x>0 -> 1 ; x<=0 -> e^x
-                    let d = self.values[a].mapv(|x| if x > 0.0 { 1.0 } else { x.exp() });
-                    grads[a] += &(&g * &d);
+                    // x>0 -> 1 ; x<=0 -> e^x = y + 1
+                    g.zip_mut_with(&self.values[i], |g, &y| {
+                        *g *= if y > 0.0 { 1.0 } else { y + 1.0 }
+                    });
+                    accumulate(&mut grads[a], g);
                 }
                 Op::Gelu(a) => {
-                    // f = x*s(cx) ; f' = s(cx) + x*c*s(cx)*(1-s(cx))
-                    let d = self.values[a].mapv(|x| {
-                        let s = sigmoid(GELU_C * x);
-                        s + x * GELU_C * s * (1.0 - s)
-                    });
-                    grads[a] += &(&g * &d);
+                    let mut g = g.as_standard_layout().into_owned();
+                    let x = self.values[a].as_standard_layout();
+                    kernels::gelu_grad(
+                        g.as_slice_mut().expect("layout contiguo"),
+                        x.as_slice().expect("layout contiguo"),
+                    );
+                    accumulate(&mut grads[a], g);
                 }
                 Op::Mse(p, t) => {
                     let gv = g[[0, 0]];
                     let diff = &self.values[p] - &self.values[t];
                     let n = diff.len() as f32;
                     let dp = diff.mapv(|d| d * 2.0 / n * gv);
-                    grads[p] += &dp;
+                    accumulate(&mut grads[p], dp);
                 }
                 Op::Bce(p, t) => {
                     let gv = g[[0, 0]];
@@ -412,7 +427,7 @@ impl Tape {
                         let pc = pi.clamp(EPS, 1.0 - EPS);
                         (pc - ti) / (pc * (1.0 - pc)) / n * gv
                     });
-                    grads[p] += &dp;
+                    accumulate(&mut grads[p], dp);
                 }
                 Op::Cce(p, t) => {
                     let gv = g[[0, 0]];
@@ -423,7 +438,7 @@ impl Tape {
                         let pc = pi.clamp(EPS, 1.0);
                         -(ti / pc) / n * gv
                     });
-                    grads[p] += &dp;
+                    accumulate(&mut grads[p], dp);
                 }
                 Op::Mae(p, t) => {
                     let gv = g[[0, 0]];
@@ -439,7 +454,7 @@ impl Tape {
                         };
                         s / n * gv
                     });
-                    grads[p] += &dp;
+                    accumulate(&mut grads[p], dp);
                 }
                 Op::Huber(p, t) => {
                     let gv = g[[0, 0]];
@@ -453,101 +468,67 @@ impl Tape {
                         };
                         g / n * gv
                     });
-                    grads[p] += &dp;
+                    accumulate(&mut grads[p], dp);
                 }
                 Op::Dropout(a) => {
-                    let mask = self.masks.get(&i).expect("dropout mask");
-                    grads[a] += &(&g * mask);
+                    g *= self.masks.get(&i).expect("dropout mask");
+                    accumulate(&mut grads[a], g);
                 }
                 Op::LayerNorm(a, gamma, beta, eps) => {
-                    let (rows, cols) = (self.values[a].nrows(), self.values[a].ncols());
+                    let x = self.values[a].as_standard_layout();
+                    let cols = x.ncols();
                     let cf = cols as f32;
-                    let mut dx = Array2::<f32>::zeros((rows, cols));
                     let mut dgamma = Array2::<f32>::zeros((1, cols));
-                    let mut dbeta = Array2::<f32>::zeros((1, cols));
-                    for r in 0..rows {
-                        // Welford en una pasada para la media y varianza de la fila.
-                        let mut mean = 0.0f32;
-                        let mut m2 = 0.0f32;
-                        let mut n = 0.0f32;
-                        for c in 0..cols {
-                            n += 1.0;
-                            let d = self.values[a][[r, c]] - mean;
-                            mean += d / n;
-                            let d2 = self.values[a][[r, c]] - mean;
-                            m2 += d * d2;
-                        }
-                        let var = m2 / cf;
-                        let std = (var + eps).sqrt();
-
-                        let mut xhat = vec![0.0f32; cols];
-                        let mut dxhat = vec![0.0f32; cols];
-                        let mut mean_dxhat = 0.0;
-                        let mut mean_dxhat_xhat = 0.0;
-                        for c in 0..cols {
-                            let xh = (self.values[a][[r, c]] - mean) / std;
-                            let dh = g[[r, c]] * self.values[gamma][[0, c]];
-                            xhat[c] = xh;
-                            dxhat[c] = dh;
-                            mean_dxhat += dh;
-                            mean_dxhat_xhat += dh * xh;
-                            dgamma[[0, c]] += g[[r, c]] * xh;
-                            dbeta[[0, c]] += g[[r, c]];
-                        }
-                        mean_dxhat /= cf;
-                        mean_dxhat_xhat /= cf;
-                        for c in 0..cols {
-                            dx[[r, c]] = (dxhat[c] - mean_dxhat - xhat[c] * mean_dxhat_xhat) / std;
-                        }
+                    let mut xhat = ndarray::Array1::<f32>::zeros(cols);
+                    accumulate(&mut grads[beta], g.sum_axis(Axis(0)).insert_axis(Axis(0)));
+                    for (xr, mut gr) in x.rows().into_iter().zip(g.rows_mut()) {
+                        let (mean, var) = kernels::mean_var(xr.as_slice().expect("fila contigua"));
+                        let inv = 1.0 / (var + eps).sqrt();
+                        Zip::from(&mut xhat)
+                            .and(&xr)
+                            .for_each(|h, &x| *h = (x - mean) * inv);
+                        Zip::from(dgamma.row_mut(0))
+                            .and(&gr)
+                            .and(&xhat)
+                            .for_each(|d, &g, &h| *d += g * h);
+                        gr *= &self.value(gamma).row(0); // ahora es dL/dxhat
+                        let m1 = gr.sum() / cf;
+                        let m2 = gr.dot(&xhat) / cf;
+                        gr.zip_mut_with(&xhat, |g, &h| *g = (*g - m1 - h * m2) * inv);
                     }
-                    grads[a] += &dx;
-                    grads[gamma] += &dgamma;
-                    grads[beta] += &dbeta;
+                    accumulate(&mut grads[a], g);
+                    accumulate(&mut grads[gamma], dgamma);
                 }
                 Op::BatchNorm(a, gamma, beta, eps) => {
-                    // Reduce sobre las filas (batch), por columna.
-                    let (rows, cols) = (self.values[a].nrows(), self.values[a].ncols());
-                    let nf = rows as f32;
-                    let mut dx = Array2::<f32>::zeros((rows, cols));
-                    let mut dgamma = Array2::<f32>::zeros((1, cols));
-                    let mut dbeta = Array2::<f32>::zeros((1, cols));
-                    for c in 0..cols {
-                        // Welford en una pasada: stats del batch para esta columna.
-                        let mut mean = 0.0f32;
-                        let mut m2 = 0.0f32;
-                        let mut n = 0.0f32;
-                        for r in 0..rows {
-                            n += 1.0;
-                            let d = self.values[a][[r, c]] - mean;
-                            mean += d / n;
-                            let d2 = self.values[a][[r, c]] - mean;
-                            m2 += d * d2;
-                        }
-                        let var = m2 / nf;
-                        let std = (var + eps).sqrt();
-
-                        let gc = self.values[gamma][[0, c]];
-                        let mut sum_dxhat = 0.0;
-                        let mut sum_dxhat_xhat = 0.0;
-                        for r in 0..rows {
-                            let xhat = (self.values[a][[r, c]] - mean) / std;
-                            let dxhat = g[[r, c]] * gc;
-                            sum_dxhat += dxhat;
-                            sum_dxhat_xhat += dxhat * xhat;
-                            dgamma[[0, c]] += g[[r, c]] * xhat;
-                            dbeta[[0, c]] += g[[r, c]];
-                        }
-                        let m1 = sum_dxhat / nf;
-                        let m2 = sum_dxhat_xhat / nf;
-                        for r in 0..rows {
-                            let xhat = (self.values[a][[r, c]] - mean) / std;
-                            let dxhat = g[[r, c]] * gc;
-                            dx[[r, c]] = (dxhat - m1 - xhat * m2) / std;
-                        }
+                    // Reduce sobre el batch. Todo se recorre por filas, en orden
+                    // de memoria, con las columnas como vector.
+                    let nf = g.nrows() as f32;
+                    let (mean, var) = kernels::column_stats(self.value(a));
+                    let inv = var.mapv(|v| 1.0 / (v + eps).sqrt());
+                    let xhat = (&self.values[a] - &mean) * &inv;
+                    let sum_g = g.sum_axis(Axis(0)).insert_axis(Axis(0));
+                    let mut dgamma = Array2::<f32>::zeros(sum_g.raw_dim());
+                    for (gr, hr) in g.rows().into_iter().zip(xhat.rows()) {
+                        Zip::from(dgamma.row_mut(0))
+                            .and(gr)
+                            .and(hr)
+                            .for_each(|d, &g, &h| *d += g * h);
                     }
-                    grads[a] += &dx;
-                    grads[gamma] += &dgamma;
-                    grads[beta] += &dbeta;
+                    // dx = γ/σ · (g - media(g) - xhat · media(g·xhat))
+                    let k = &self.values[gamma] * &inv;
+                    for (mut gr, hr) in g.rows_mut().into_iter().zip(xhat.rows()) {
+                        Zip::from(&mut gr)
+                            .and(hr)
+                            .and(sum_g.row(0))
+                            .and(dgamma.row(0))
+                            .and(k.row(0))
+                            .for_each(|g, &h, &sg, &sgh, &k| {
+                                *g = k * (*g - sg / nf - h * (sgh / nf));
+                            });
+                    }
+                    accumulate(&mut grads[a], g);
+                    accumulate(&mut grads[gamma], dgamma);
+                    accumulate(&mut grads[beta], sum_g);
                 }
                 Op::Embedding(idx, table, dim) => {
                     // Scatter-add del gradiente hacia las filas de la tabla usadas.
@@ -563,7 +544,7 @@ impl Tape {
                             }
                         }
                     }
-                    grads[table] += &dtable;
+                    accumulate(&mut grads[table], dtable);
                     // idx no es diferenciable: su gradiente queda en cero.
                 }
             }
@@ -638,6 +619,58 @@ mod tests {
                 analytic[[i, 0]],
                 numeric
             );
+        }
+    }
+
+    /// Gradient check de todas las operaciones no lineales y de normalización,
+    /// respecto a la entrada y a los parámetros (gamma, beta).
+    #[test]
+    fn gradientes_coinciden_con_diferencias_finitas() {
+        type Build = fn(&mut Tape, usize, usize, usize) -> usize;
+        let ops: [(&str, Build); 9] = [
+            ("relu", |t, x, _, _| t.relu(x)),
+            ("sigmoid", |t, x, _, _| t.sigmoid(x)),
+            ("tanh", |t, x, _, _| t.tanh(x)),
+            ("softmax", |t, x, _, _| t.softmax(x)),
+            ("leaky_relu", |t, x, _, _| t.leaky_relu(x)),
+            ("elu", |t, x, _, _| t.elu(x)),
+            ("gelu", |t, x, _, _| t.gelu(x)),
+            ("layer_norm", |t, x, g, b| t.layer_norm(x, g, b, 1e-5)),
+            ("batch_norm", |t, x, g, b| {
+                let (m, v) = kernels::column_stats(t.value(x));
+                t.batch_norm(x, g, b, &m, &v, 1e-5)
+            }),
+        ];
+        let mut rng = Rng::new(9);
+        let mut rand = |r, c| Array2::from_shape_fn((r, c), |_| rng.normal());
+        let base = [rand(5, 11), rand(1, 11), rand(1, 11)];
+        let target = rand(5, 11);
+        for (name, op) in ops {
+            let run = |p: &[Array2<f32>; 3]| {
+                let mut t = Tape::new();
+                let ids = [t.param(&p[0]), t.param(&p[1]), t.param(&p[2])];
+                let y = op(&mut t, ids[0], ids[1], ids[2]);
+                let ti = t.constant(&target);
+                let l = t.mse(y, ti);
+                let grads = t.backward(l);
+                assert!(grads[ti].is_empty(), "un constant no lleva gradiente");
+                (t.value(l)[[0, 0]], ids.map(|i| grads[i].clone()))
+            };
+            let (_, analytic) = run(&base);
+            for k in 0..3 {
+                assert_eq!(analytic[k].dim(), base[k].dim());
+                for (at, &want) in analytic[k].indexed_iter() {
+                    let eps = 5e-3;
+                    let (mut hi, mut lo) = (base.clone(), base.clone());
+                    hi[k][at] += eps;
+                    lo[k][at] -= eps;
+                    let num = (run(&hi).0 - run(&lo).0) / (2.0 * eps);
+                    assert!(
+                        (num - want).abs() < 2e-3,
+                        "{name} param {k} {at:?}: analítico {want}, numérico {num}"
+                    );
+                }
+            }
         }
     }
 }

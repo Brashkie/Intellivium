@@ -6,25 +6,67 @@ versionado [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-24
+### Performance
+Entrenamiento entre 1.7× y 3.6× más rápido que la 0.15.0 según la red. Medianas,
+contenedor de 2 núcleos (Xeon 2.1 GHz):
+
+| Una época (256 muestras, batch 64, Adam) | 0.15.0 | 0.16.0 | Mejora |
+|---|---:|---:|---:|
+| MLP ReLU 64→128→128→10 | 1.05 ms | 0.63 ms | 1.7× |
+| MLP ReLU 64→512→512→10 | 12.9 ms | 7.3 ms | 1.8× |
+| MLP Tanh 64→128→128→10 | 2.43 ms | 0.76 ms | 3.2× |
+| MLP GELU 64→128→128→10 | 1.43 ms | 0.78 ms | 1.8× |
+| Dense 256 + LayerNorm | 2.00 ms | 0.56 ms | 3.6× |
+| Dense 256 + BatchNorm | 2.04 ms | 0.57 ms | 3.6× |
+
+- **Estadísticas de normalización**: Welford se reemplaza por dos pasadas con 8
+  acumuladores (LayerNorm) y por un recorrido por filas (BatchNorm).
+- **`exp`, `sigmoid`, `tanh`, `softmax` y GELU vectorizados**, con error relativo
+  menor a 3e-7 en `exp` y `tanh`. AVX2 se detecta al ejecutar; sin él se usa la
+  versión base, con el mismo resultado.
+- **Optimizadores en una sola pasada in-place**, sin arrays temporales. Adam y
+  AdamW además usan AVX2.
+- **Autograd con menos trabajo**: los pesos y los datos se toman prestados en vez
+  de copiarse, y no se calcula el gradiente de la entrada, que nadie usaba.
+- **MatMul multihilo** para matrices grandes. Con redes de 1024 neuronas aporta
+  entre 25 y 40 % en 2 núcleos; en las pequeñas no se activa.
+- Predicción (256 muestras, red de 256): 0.67 → 0.61 ms, mejora pequeña.
+### Added
+- Variable de entorno `INTELLIVIUM_THREADS` (`1` desactiva los hilos).
+- Gradient check numérico de todas las activaciones, LayerNorm y BatchNorm.
+### Changed
+- Las normas de gradiente (clipping y SAM) se acumulan en f64 en vez de Neumaier.
+- `examples/bench.rs` mide solo el entrenamiento; antes incluía crear el modelo.
+- Rust: `Tape` ahora tiene un lifetime (`Tape<'a>`), `value()` devuelve una vista y
+  hay `param()` y `constant()` para registrar tensores sin copiarlos.
+- Roadmap: la Fase 10 pasa de GPU a **Hardware modesto**. La prioridad es la CPU;
+  `wgpu` queda solo en Exploración.
+### Notes
+- Mismos resultados que la 0.15.0: 60 configuraciones entrenadas con ambas
+  versiones difieren como máximo en 3e-7 en la loss.
+- Se probó un kernel MatMul propio en AVX2+FMA. Con un hilo no superó a
+  `matrixmultiply`, así que no se incluye.
+
 ## [0.15.0] - 2026-12-23
 ### Performance
 - **Welford en una pasada** para toda la estadística de normalización
   (LayerNorm fwd/bwd, BatchNorm bwd, column_stats): media y varianza a la vez
-  en una sola pasada sobre los datos (antes dos), con la mitad de accesos a
-  memoria y mayor estabilidad numérica.
+  en una sola pasada sobre los datos (antes dos).
+  **Corrección (0.16.0):** no era una mejora de rendimiento. Al medirlo resultó
+  unas 4 veces más lento que las dos pasadas; se retiró en la 0.16.0.
 - **Suma compensada de Neumaier (Kahan mejorado)** en todas las reducciones
   críticas: las 5 losses (MSE/BCE/CCE/MAE/Huber) y las normas L2 globales de
-  gradient clipping y SAM. Reduce el error de redondeo en sumas largas de f32
-  sin coste perceptible.
+  gradient clipping y SAM. Reduce el error de redondeo en sumas largas de f32.
 - La corrección se mantiene exacta (gradient-check numérico en verde).
 ### Added
 - **Benchmarks con Criterion** (`cargo bench -p neuroforge-core`): paso de
   entrenamiento de un MLP 64→128→128→10 y LayerNorm a varios anchos.
   Referencia (contenedor 2 cores, release): MLP ~876 µs/época (batch 64);
   LayerNorm 64/256/512 feats ≈ 244 µs / 1.98 ms / … por época.
+  **Corrección (0.16.0):** Criterion se retiró después; el benchmark es
+  `examples/bench.rs`, con `std::time` y sin dependencias.
 - Test de precisión de la suma de Neumaier vs suma naïve.
-### Changed
-- `examples/bench.rs` (medía con `Instant`) reemplazado por el bench de Criterion.
 
 ## [0.14.0] - 2026-10-19
 ### Added
